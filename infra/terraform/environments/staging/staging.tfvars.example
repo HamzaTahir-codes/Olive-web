@@ -1,0 +1,13 @@
+# Copy to staging.tfvars (CI passes -var-file=staging.tfvars when present). Staging: single NAT, single-AZ RDS without replica,
+# 1-shard Redis (still cluster mode for client parity), smaller nodes.
+region            = "us-east-1"
+azs               = ["us-east-1a", "us-east-1b", "us-east-1c"]
+route53_zone_name = "olivia.example.com"
+app_domain        = "staging.olivia.example.com"
+cdn_domain        = "cdn.staging.olivia.example.com"
+
+eks_public_access_cidrs = ["203.0.113.0/24"]
+
+create_ecr = false # repos are shared; created by the production stack
+
+alarm_emails = ["dev-alerts@olivia.example.com"]

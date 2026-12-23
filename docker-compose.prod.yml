@@ -1,0 +1,140 @@
+# =============================================================================
+# Production-like override for single-host / staging-on-a-VM use.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# - Data-tier ports are NOT published (only nginx :80/:443 is reachable).
+# - CPU/memory limits + reservations, restart policies, log rotation.
+# - Requires Docker Compose >= 2.24 (for the `!reset` merge tag).
+# - Real deployments use Kubernetes (infra/k8s) — this file is for prod-parity
+#   testing, load tests on a single big box, and small self-hosted installs.
+# =============================================================================
+
+x-prod-logging: &prod-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+    compress: "true"
+
+services:
+  postgres:
+    ports: !reset []
+    command:
+      - postgres
+      - -c
+      - max_connections=300
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_min_duration_statement=300
+    deploy:
+      resources:
+        limits: { cpus: "4", memory: 4G }
+        reservations: { cpus: "1", memory: 1G }
+    restart: always
+    logging: *prod-logging
+
+  pgbouncer:
+    ports: !reset []
+    environment:
+      MAX_CLIENT_CONN: "5000"
+      DEFAULT_POOL_SIZE: "60"
+      MAX_DB_CONNECTIONS: "250"
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 256M }
+        reservations: { cpus: "0.25", memory: 64M }
+    restart: always
+    logging: *prod-logging
+
+  redis:
+    ports: !reset []
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1536M }
+        reservations: { cpus: "0.25", memory: 256M }
+    restart: always
+    logging: *prod-logging
+
+  minio:
+    ports: !reset []
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1G }
+    restart: always
+    logging: *prod-logging
+
+  mailhog:
+    # Replace with a real SMTP relay (SES) in production; kept for parity but hidden.
+    ports: !reset []
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 128M }
+    restart: always
+    logging: *prod-logging
+
+  migrate:
+    environment:
+      RUN_SEED: ${RUN_SEED:-false}
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512M }
+    logging: *prod-logging
+
+  api:
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=768
+    deploy:
+      replicas: 3
+      resources:
+        limits: { cpus: "1", memory: 1G }
+        reservations: { cpus: "0.5", memory: 512M }
+      restart_policy:
+        condition: any
+        delay: 2s
+        window: 30s
+    restart: always
+    logging: *prod-logging
+
+  worker:
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=768
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "1", memory: 1G }
+        reservations: { cpus: "0.25", memory: 256M }
+    restart: always
+    logging: *prod-logging
+
+  web:
+    environment:
+      NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=768
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "1", memory: 1G }
+        reservations: { cpus: "0.5", memory: 512M }
+    restart: always
+    logging: *prod-logging
+
+  nginx:
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 512M }
+        reservations: { cpus: "0.5", memory: 128M }
+    restart: always
+    logging: *prod-logging

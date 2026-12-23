@@ -1,0 +1,44 @@
+# AWS Load Balancer Controller Ingress (controller + IRSA installed via Terraform
+# outputs / Helm). Replace the placeholder ARNs with Terraform outputs:
+#   acm_certificate_arn, waf_web_acl_arn
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: olivia-alb
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/group.name: olivia-production
+    alb.ingress.kubernetes.io/ip-address-type: ipv4
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    alb.ingress.kubernetes.io/certificate-arn: arn:aws:acm:us-east-1:123456789012:certificate/REPLACE_ME
+    alb.ingress.kubernetes.io/wafv2-acl-arn: arn:aws:wafv2:us-east-1:123456789012:regional/webacl/olivia-production/REPLACE_ME
+    alb.ingress.kubernetes.io/load-balancer-attributes: >-
+      idle_timeout.timeout_seconds=60,routing.http2.enabled=true,routing.http.drop_invalid_header_fields.enabled=true,deletion_protection.enabled=true,access_logs.s3.enabled=true,access_logs.s3.bucket=olivia-production-alb-logs
+    alb.ingress.kubernetes.io/target-group-attributes: >-
+      deregistration_delay.timeout_seconds=30,load_balancing.algorithm.type=least_outstanding_requests
+    alb.ingress.kubernetes.io/tags: Project=olivia-market,Environment=production
+    # external-dns creates the Route53 alias record for the hosts below
+    external-dns.alpha.kubernetes.io/hostname: olivia.example.com,www.olivia.example.com
+spec:
+  ingressClassName: alb
+  rules:
+    - host: olivia.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  name: http

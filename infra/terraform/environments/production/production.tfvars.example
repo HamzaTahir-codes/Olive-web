@@ -1,0 +1,21 @@
+# Copy to production.tfvars (CI passes -var-file=production.tfvars when present). No secrets here.
+region             = "us-east-1"
+azs                = ["us-east-1a", "us-east-1b", "us-east-1c"]
+route53_zone_name  = "olivia.example.com"
+app_domain         = "olivia.example.com"
+cdn_domain         = "cdn.olivia.example.com"
+
+eks_public_access_cidrs = ["203.0.113.0/24"] # office / VPN / CI runners
+
+app_min_nodes = 3
+app_max_nodes = 20
+
+rds_instance_class         = "db.r7g.xlarge"
+rds_replica_instance_class = "db.r7g.large"
+
+redis_node_type          = "cache.r7g.large"
+redis_shards             = 2
+redis_replicas_per_shard = 1
+
+alarm_emails = ["oncall@olivia.example.com"]
+# alb_arn_suffix = "app/k8s-oliviaproduction-0123456789/abcdef0123456789"

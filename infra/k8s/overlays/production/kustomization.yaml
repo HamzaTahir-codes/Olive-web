@@ -1,0 +1,59 @@
+# Production (EKS): AWS ALB Ingress (WAFv2 + ACM, least-outstanding-requests,
+# target-type ip with pod readiness gates) replaces the ingress-nginx Ingress;
+# secrets come from AWS Secrets Manager via External Secrets Operator;
+# api/worker ServiceAccounts assume an IRSA role for S3.
+#   kubectl apply -k infra/k8s/overlays/production
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: olivia
+
+resources:
+  - ../../base
+  - ingress-alb.yaml
+  - external-secret.yaml
+
+labels:
+  - pairs:
+      environment: production
+    includeSelectors: false
+
+images:
+  - name: olivia/api
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/olivia/api
+    newTag: "1.0.0"   # CI: kustomize edit set image olivia/api=...:<git-sha>
+  - name: olivia/web
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/olivia/web
+    newTag: "1.0.0"
+
+configMapGenerator:
+  - name: olivia-config
+    behavior: merge
+    literals:
+      - WEB_URL=https://olivia.example.com
+      - S3_BUCKET=olivia-production-media-123456789012   # terraform output media_bucket
+      - S3_PUBLIC_URL=https://cdn.olivia.example.com
+
+patches:
+  # Remove the ingress-nginx Ingress from base (ALB is used instead).
+  - patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: Ingress
+      metadata:
+        name: olivia
+  # ALB pod readiness gates => no 502s during rolling updates (target-type ip).
+  - target: { kind: Namespace, name: olivia }
+    patch: |-
+      - op: add
+        path: /metadata/labels/elbv2.k8s.aws~1pod-readiness-gate-inject
+        value: enabled
+  # IRSA role for S3 media access (output `media_irsa_role_arn` from Terraform).
+  - target: { kind: ServiceAccount, name: "olivia-(api|worker)" }
+    patch: |-
+      - op: add
+        path: /metadata/annotations
+        value:
+          eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/olivia-production-app
+  # (The EKS pod-identity webhook injects its own projected `aws-iam-token`
+  #  volume, so automountServiceAccountToken stays false = no K8s API token.)

@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: olivia
+  labels:
+    app.kubernetes.io/name: olivia
+    # Pod Security Admission: app pods must satisfy the "restricted" profile.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

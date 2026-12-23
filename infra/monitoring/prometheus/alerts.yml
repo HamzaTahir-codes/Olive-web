@@ -1,0 +1,197 @@
+# Prometheus alerting rules for Olivia Market. Validate: promtool check rules alerts.yml
+groups:
+  - name: olivia-slo
+    rules:
+      - record: olivia:api_requests:rate5m
+        expr: sum(rate(http_request_duration_seconds_count{service="api"}[5m]))
+
+      - record: olivia:api_5xx:ratio_rate5m
+        expr: |
+          sum(rate(http_request_duration_seconds_count{service="api",status_code=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_request_duration_seconds_count{service="api"}[5m])), 1e-9)
+
+      - record: olivia:api_latency:p95_5m
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="api"}[5m])))
+
+      - alert: ApiHighLatencyP95
+        expr: olivia:api_latency:p95_5m > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency {{ $value | humanizeDuration }} (> 500ms)"
+          description: "p95 over all routes has exceeded 500ms for 10m. Check DB (slow queries, pool waits), Redis, and HPA saturation."
+          runbook_url: docs/ops/RUNBOOK.md#high-latency
+
+      - alert: ApiHighLatencyP95Critical
+        expr: olivia:api_latency:p95_5m > 1.5
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API p95 latency {{ $value | humanizeDuration }} (> 1.5s)"
+          runbook_url: docs/ops/RUNBOOK.md#high-latency
+
+      - alert: ApiRouteHighLatencyP95
+        expr: |
+          histogram_quantile(0.95, sum by (le, route) (rate(http_request_duration_seconds_bucket{service="api"}[5m]))) > 1
+          and on (route) sum by (route) (rate(http_request_duration_seconds_count{service="api"}[5m])) > 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Route {{ $labels.route }} p95 > 1s"
+
+      - alert: ApiHigh5xxRate
+        expr: olivia:api_5xx:ratio_rate5m > 0.02 and olivia:api_requests:rate5m > 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx rate {{ $value | humanizePercentage }} (> 2%)"
+          runbook_url: docs/ops/RUNBOOK.md#elevated-5xx
+
+      - alert: IngressHigh5xxRate
+        expr: |
+          sum(rate(nginx_ingress_controller_requests{namespace="olivia",status=~"5.."}[5m]))
+            / clamp_min(sum(rate(nginx_ingress_controller_requests{namespace="olivia"}[5m])), 1e-9) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Edge 5xx rate {{ $value | humanizePercentage }} (> 2%)"
+
+      - alert: ApiTargetDown
+        expr: up{job=~"olivia-api|api"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API pod {{ $labels.pod }} not scrapeable"
+
+      - alert: NodeEventLoopLagHigh
+        expr: max by (pod) (nodejs_eventloop_lag_seconds{service="api"}) > 0.2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Event loop lag {{ $value | humanizeDuration }} on {{ $labels.pod }} (CPU-bound work on the request path?)"
+
+  - name: olivia-kubernetes
+    rules:
+      - alert: PodRestartingFrequently
+        expr: increase(kube_pod_container_status_restarts_total{namespace="olivia"}[30m]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.pod }}/{{ $labels.container }} restarted {{ $value }} times in 30m"
+          runbook_url: docs/ops/RUNBOOK.md#crashloop
+
+      - alert: PodCrashLooping
+        expr: max by (namespace, pod, container) (kube_pod_container_status_waiting_reason{namespace="olivia",reason="CrashLoopBackOff"}) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.pod }} is in CrashLoopBackOff"
+
+      - alert: OOMKilled
+        expr: increase(kube_pod_container_status_restarts_total{namespace="olivia"}[15m]) > 0
+          and on (namespace, pod, container) kube_pod_container_status_last_terminated_reason{namespace="olivia",reason="OOMKilled"} == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.container }} in {{ $labels.pod }} was OOMKilled"
+
+      - alert: HpaAtMaxReplicas
+        expr: |
+          kube_horizontalpodautoscaler_status_current_replicas{namespace="olivia"}
+            >= kube_horizontalpodautoscaler_spec_max_replicas{namespace="olivia"}
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "HPA {{ $labels.horizontalpodautoscaler }} pinned at max replicas — raise max or add capacity"
+
+      - alert: DeploymentReplicasUnavailable
+        expr: kube_deployment_status_replicas_unavailable{namespace="olivia"} > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.deployment }} has unavailable replicas for 10m"
+
+      - alert: ContainerCpuThrottling
+        expr: |
+          sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="olivia"}[5m]))
+            / clamp_min(sum by (pod) (rate(container_cpu_cfs_periods_total{namespace="olivia"}[5m])), 1e-9) > 0.25
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.pod }} CPU-throttled >25% of periods"
+
+  - name: olivia-datastores
+    rules:
+      - alert: PostgresConnectionsHigh
+        expr: |
+          sum by (instance) (pg_stat_database_numbackends)
+            / on (instance) max by (instance) (pg_settings_max_connections) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connections at {{ $value | humanizePercentage }} of max_connections"
+          runbook_url: docs/ops/RUNBOOK.md#db-connections
+
+      - alert: PostgresConnectionsCritical
+        expr: |
+          sum by (instance) (pg_stat_database_numbackends)
+            / on (instance) max by (instance) (pg_settings_max_connections) > 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL connections at {{ $value | humanizePercentage }} — new connections will fail"
+
+      - alert: PgBouncerClientsWaiting
+        expr: max(pgbouncer_pools_client_waiting_connections) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} clients waiting for a PgBouncer server connection (pool too small or slow queries)"
+
+      - alert: RedisMemoryHigh
+        expr: max by (instance) (redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1)) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis memory at {{ $value | humanizePercentage }} (noeviction: writes fail at 100%)"
+          runbook_url: docs/ops/RUNBOOK.md#redis-memory
+
+      - alert: RedisMemoryCritical
+        expr: max by (instance) (redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1)) > 0.95
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis memory at {{ $value | humanizePercentage }}"
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis exporter cannot reach Redis"
+
+      - alert: BullMQBacklogGrowing
+        expr: sum by (queue) (bullmq_queue_waiting) > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Queue {{ $labels.queue }} has {{ $value }} waiting jobs — scale workers"
