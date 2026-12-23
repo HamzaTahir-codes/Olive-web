@@ -334,7 +334,8 @@ The full guide is in [`docs/ops/RUNBOOK.md`](docs/ops/RUNBOOK.md). In short:
    - Repo secrets `AWS_ECR_PUSH_ROLE_ARN` and `AWS_TERRAFORM_ROLE_ARN`.
    - Environments `staging` and `production`, with required reviewers on production. Each needs the secret `AWS_DEPLOY_ROLE_ARN` and the variables `EKS_CLUSTER_NAME` and `BASE_URL`.
    - Repo variable `AWS_REGION`.
-8. Push to `main`. CD deploys to staging, then to production once approved.
+8. **Switch the pipelines on** by setting the repository variables `TERRAFORM_ENABLED=true` and `CD_ENABLED=true`. Until then, the CD and Terraform plan/apply jobs are skipped, so `main` stays green before AWS exists.
+9. Push to `main`. CD deploys to staging, then to production once approved.
 
 > **Cost note:** the production defaults (Multi-AZ RDS with a replica, a 2-shard Redis cluster, three NAT gateways, compute-optimised servers) are sized for 10k+ users and cost a few thousand USD a month. Start with staging-sized values until traffic grows.
 >

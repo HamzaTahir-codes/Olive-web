@@ -29,6 +29,9 @@ jobs:
   # ---------------------------------------------------------------------------
   build:
     name: Build & push (${{ matrix.app }})
+    # Deployments stay off until AWS (ECR/EKS/OIDC roles) is set up: set the repository
+    # variable CD_ENABLED=true. Downstream deploy jobs are skipped with this one.
+    if: vars.CD_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

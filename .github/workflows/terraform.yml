@@ -86,8 +86,10 @@ jobs:
   plan:
     name: plan (${{ matrix.stack.name }})
     needs: [discover, fmt-validate]
-    # Fork PRs have no access to secrets / OIDC.
+    # Fork PRs have no access to secrets / OIDC. Plans/applies stay off until AWS is
+    # bootstrapped: set the repository variable TERRAFORM_ENABLED=true (see README).
     if: >-
+      vars.TERRAFORM_ENABLED == 'true' &&
       needs.discover.outputs.stacks != '[]' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
