@@ -1,0 +1,46 @@
+{
+  "name": "@olivia/design-tokens",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Olivia Market design tokens: JS tokens, CSS custom properties (light/dark) and a Tailwind v3 preset. No build step.",
+  "license": "UNLICENSED",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "require": "./index.js",
+      "default": "./index.js"
+    },
+    "./tailwind-preset": {
+      "types": "./tailwind-preset.d.ts",
+      "require": "./tailwind-preset.js",
+      "default": "./tailwind-preset.js"
+    },
+    "./tailwind-preset.js": {
+      "types": "./tailwind-preset.d.ts",
+      "require": "./tailwind-preset.js",
+      "default": "./tailwind-preset.js"
+    },
+    "./tokens.css": "./tokens.css",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "tailwind-preset.js",
+    "tailwind-preset.d.ts",
+    "tokens.css"
+  ],
+  "sideEffects": [
+    "*.css"
+  ],
+  "peerDependencies": {
+    "tailwindcss": "^3.4.1"
+  },
+  "peerDependenciesMeta": {
+    "tailwindcss": {
+      "optional": true
+    }
+  }
+}
