@@ -1,0 +1,13 @@
+# Always check out with LF: shell scripts, Dockerfiles, nginx and k8s configs run on Linux.
+* text=auto eol=lf
+
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.webp binary
+*.avif binary
+*.ico  binary
+*.woff binary
+*.woff2 binary
+*.zip  binary
