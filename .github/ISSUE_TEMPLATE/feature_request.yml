@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest an improvement for Olivia Market
+title: "[Feature]: "
+labels: [enhancement, triage]
+body:
+  - type: dropdown
+    id: persona
+    attributes:
+      label: Who is this for?
+      options: [Shopper / customer, Vendor, Admin / operations, Developer / platform]
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What problem are you trying to solve? "As a ..., I want ..., so that ..."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: impact
+    attributes:
+      label: Impact
+      options:
+        - label: Requires API contract change (docs/API_CONTRACT.md)
+        - label: Requires database migration
+        - label: Affects performance-critical paths (catalog, cart, checkout)
+        - label: Requires infrastructure changes
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      placeholder: |
+        - [ ] ...

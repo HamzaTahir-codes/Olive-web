@@ -1,0 +1,474 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+  HUSKY: "0"
+  NEXT_TELEMETRY_DISABLED: "1"
+  NPM_CONFIG_FUND: "false"
+  NPM_CONFIG_UPDATE_NOTIFIER: "false"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Detect which parts of the monorepo changed.
+  # ---------------------------------------------------------------------------
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      api: ${{ steps.flags.outputs.api }}
+      web: ${{ steps.flags.outputs.web }}
+      e2e: ${{ steps.flags.outputs.e2e }}
+      docker_matrix: ${{ steps.flags.outputs.docker_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            shared: &shared
+              - 'package.json'
+              - 'package-lock.json'
+              - 'packages/**'
+              - '.github/workflows/ci.yml'
+              - '.github/scripts/**'
+            api:
+              - *shared
+              - 'apps/api/**'
+            web:
+              - *shared
+              - 'apps/web/**'
+            e2e:
+              - *shared
+              - 'apps/**'
+              - 'tests/e2e/**'
+              - 'tests/load/**'
+      - name: Compute flags
+        id: flags
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' }}
+          API: ${{ steps.filter.outputs.api }}
+          WEB: ${{ steps.filter.outputs.web }}
+          E2E: ${{ steps.filter.outputs.e2e }}
+        run: |
+          [ "$FORCE" = "true" ] && API=true WEB=true E2E=true
+          # Only consider apps that actually exist in the tree (other teams may not have landed yet).
+          [ -f apps/api/package.json ] || API=false
+          [ -f apps/web/package.json ] || WEB=false
+          { [ -f apps/api/package.json ] && [ -f apps/web/package.json ]; } || E2E=false
+          matrix='[]'
+          if [ "$API" = "true" ] && [ -f apps/api/Dockerfile ]; then matrix=$(jq -c '. + ["api"]' <<<"$matrix"); fi
+          if [ "$WEB" = "true" ] && [ -f apps/web/Dockerfile ]; then matrix=$(jq -c '. + ["web"]' <<<"$matrix"); fi
+          {
+            echo "api=$API"
+            echo "web=$WEB"
+            echo "e2e=$E2E"
+            echo "docker_matrix=$matrix"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Lint / typecheck / unit test / build per workspace
+  # ---------------------------------------------------------------------------
+  api:
+    name: API - lint, typecheck, unit test, build
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Build shared packages
+        run: bash .github/scripts/build-shared-packages.sh
+      - name: Generate Prisma client
+        run: if [ -f apps/api/prisma/schema.prisma ]; then npm exec -w @olivia/api -- prisma generate; fi
+      - run: npm run lint -w @olivia/api
+      - run: npm run typecheck -w @olivia/api
+      - name: Unit tests (with coverage)
+        run: bash .github/scripts/run-tests-with-coverage.sh @olivia/api apps/api
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-api
+          path: apps/api/coverage
+          if-no-files-found: warn
+          retention-days: 14
+      - run: npm run build -w @olivia/api
+
+  web:
+    name: Web - lint, typecheck, unit test, build
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEXT_PUBLIC_API_URL: /api/v1
+      API_INTERNAL_URL: http://localhost:4000/api/v1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Cache Next.js build cache
+        uses: actions/cache@v4
+        with:
+          path: apps/web/.next/cache
+          key: nextjs-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-${{ hashFiles('apps/web/**/*.ts', 'apps/web/**/*.tsx', 'apps/web/**/*.css') }}
+          restore-keys: |
+            nextjs-${{ runner.os }}-${{ hashFiles('package-lock.json') }}-
+      - run: npm ci
+      - name: Build shared packages
+        run: bash .github/scripts/build-shared-packages.sh
+      - run: npm run lint -w @olivia/web
+      - run: npm run typecheck -w @olivia/web
+      - name: Unit tests (with coverage)
+        run: bash .github/scripts/run-tests-with-coverage.sh @olivia/web apps/web
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-web
+          path: apps/web/coverage
+          if-no-files-found: warn
+          retention-days: 14
+      - run: npm run build -w @olivia/web
+
+  # ---------------------------------------------------------------------------
+  # API integration tests against real Postgres 16 + Redis 7
+  # ---------------------------------------------------------------------------
+  api-integration:
+    name: API - integration (Postgres + Redis)
+    needs: changes
+    if: needs.changes.outputs.api == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: olivia
+          POSTGRES_PASSWORD: olivia
+          POSTGRES_DB: olivia_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U olivia -d olivia_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      NODE_ENV: test
+      PORT: "4000"
+      DATABASE_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DATABASE_READ_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DIRECT_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-access-secret-not-for-production-0123456789
+      JWT_REFRESH_SECRET: ci-refresh-secret-not-for-production-0123456789
+      WEB_URL: http://localhost:8080
+      PLATFORM_COMMISSION_PCT: "10"
+      S3_ENDPOINT: http://localhost:9000
+      S3_BUCKET: olivia-ci
+      S3_ACCESS_KEY: ci
+      S3_SECRET_KEY: ci-secret
+      S3_PUBLIC_URL: http://localhost:9000/olivia-ci
+      SMTP_HOST: localhost
+      SMTP_PORT: "1025"
+      MAIL_FROM: ci@olivia.test
+      # STRIPE_SECRET_KEY intentionally unset -> payment mock mode
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - name: Build shared packages
+        run: bash .github/scripts/build-shared-packages.sh
+      - name: Generate Prisma client
+        run: if [ -f apps/api/prisma/schema.prisma ]; then npm exec -w @olivia/api -- prisma generate; fi
+      - name: Apply migrations (prisma migrate deploy)
+        run: npm run db:deploy -w @olivia/api
+      - name: Seed database
+        run: npm run db:seed -w @olivia/api
+      - name: Integration tests
+        run: |
+          if node -e "process.exit(require('./apps/api/package.json').scripts?.['test:integration'] ? 0 : 1)"; then
+            npm run test:integration -w @olivia/api
+          else
+            echo "::notice::No test:integration script in @olivia/api - running the default test suite against the live DB."
+            npm run test -w @olivia/api
+          fi
+      - name: Build API
+        run: npm run build -w @olivia/api
+      - name: Start API
+        working-directory: apps/api
+        run: nohup node dist/server.js > "$RUNNER_TEMP/api.log" 2>&1 &
+      - name: Wait for API readiness
+        run: bash .github/scripts/wait-for-url.sh http://localhost:4000/health/ready 90
+      - uses: grafana/setup-k6-action@v1
+      - name: Contract smoke test (k6 smoke.js against the API)
+        run: k6 run --quiet tests/load/smoke.js
+        env:
+          BASE_URL: http://localhost:4000
+          SMOKE_WEB: "false"
+          SMOKE_VUS: "2"
+          SMOKE_DURATION: 20s
+          THINK_TIME_MULTIPLIER: "0"
+      - name: Upload API log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-integration-log
+          path: ${{ runner.temp }}/api.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Playwright end-to-end: real API + web behind an NGINX LB on :8080
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: E2E - Playwright
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: olivia
+          POSTGRES_PASSWORD: olivia
+          POSTGRES_DB: olivia_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U olivia -d olivia_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      NODE_ENV: production
+      PORT: "4000"
+      DATABASE_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DATABASE_READ_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DIRECT_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      REDIS_URL: redis://localhost:6379
+      JWT_ACCESS_SECRET: ci-access-secret-not-for-production-0123456789
+      JWT_REFRESH_SECRET: ci-refresh-secret-not-for-production-0123456789
+      WEB_URL: http://localhost:8080
+      PLATFORM_COMMISSION_PCT: "10"
+      S3_ENDPOINT: http://localhost:9000
+      S3_BUCKET: olivia-ci
+      S3_ACCESS_KEY: ci
+      S3_SECRET_KEY: ci-secret
+      S3_PUBLIC_URL: http://localhost:9000/olivia-ci
+      SMTP_HOST: localhost
+      SMTP_PORT: "1025"
+      MAIL_FROM: ci@olivia.test
+      NEXT_PUBLIC_API_URL: /api/v1
+      API_INTERNAL_URL: http://localhost:4000/api/v1
+      E2E_BASE_URL: http://localhost:8080
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/e2e/package-lock.json
+      - run: npm ci
+        env:
+          NODE_ENV: development
+      - name: Build shared packages
+        run: bash .github/scripts/build-shared-packages.sh
+      - name: Generate Prisma client
+        run: if [ -f apps/api/prisma/schema.prisma ]; then npm exec -w @olivia/api -- prisma generate; fi
+      - name: Migrate & seed
+        run: |
+          npm run db:deploy -w @olivia/api
+          npm run db:seed -w @olivia/api
+      - name: Build & start API
+        run: |
+          npm run build -w @olivia/api
+          cd apps/api && nohup node dist/server.js > "$RUNNER_TEMP/api.log" 2>&1 &
+          bash .github/scripts/wait-for-url.sh http://localhost:4000/health/ready 90
+      # Web is built after the API is up so SSG/ISR pages can fetch catalog data at build time.
+      - name: Build & start web
+        run: |
+          npm run build -w @olivia/web
+          cd apps/web && PORT=3000 HOSTNAME=0.0.0.0 nohup npx next start -p 3000 > "$RUNNER_TEMP/web.log" 2>&1 &
+          bash .github/scripts/wait-for-url.sh http://localhost:3000/ 120
+      - name: Start NGINX load balancer (:8080 -> web:3000, /api -> api:4000)
+        run: |
+          docker run -d --name olivia-lb --network host \
+            -v "$GITHUB_WORKSPACE/tests/e2e/ci/nginx.conf:/etc/nginx/nginx.conf:ro" nginx:1.27-alpine
+          bash .github/scripts/wait-for-url.sh http://localhost:8080/api/v1/health 60
+          bash .github/scripts/wait-for-url.sh http://localhost:8080/ 60
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tests/e2e/package-lock.json') }}
+      - name: Install e2e dependencies
+        working-directory: tests/e2e
+        env:
+          NODE_ENV: development
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Run Playwright
+        working-directory: tests/e2e
+        run: npx playwright test --project=chromium
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            tests/e2e/playwright-report
+            tests/e2e/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Collect server logs
+        if: always()
+        run: docker logs olivia-lb > "$RUNNER_TEMP/nginx.log" 2>&1 || true
+      - name: Upload server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-server-logs
+          path: |
+            ${{ runner.temp }}/api.log
+            ${{ runner.temp }}/web.log
+            ${{ runner.temp }}/nginx.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Docker build (no push) + Trivy image scan
+  # ---------------------------------------------------------------------------
+  docker:
+    name: Docker - build & scan (${{ matrix.app }})
+    needs: changes
+    if: needs.changes.outputs.docker_matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.changes.outputs.docker_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/${{ matrix.app }}/Dockerfile
+          push: false
+          load: true
+          provenance: false
+          tags: olivia/${{ matrix.app }}:ci-${{ github.sha }}
+          build-args: |
+            NEXT_PUBLIC_API_URL=/api/v1
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+      - name: Trivy scan (SARIF report, non-blocking)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: olivia/${{ matrix.app }}:ci-${{ github.sha }}
+          format: sarif
+          output: trivy-${{ matrix.app }}.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          ignore-unfixed: true
+          exit-code: "0"
+      - name: Upload Trivy SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true # not permitted on fork PRs
+        with:
+          sarif_file: trivy-${{ matrix.app }}.sarif
+          category: trivy-${{ matrix.app }}
+      - name: Trivy gate (fail on fixable CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
+        with:
+          image-ref: olivia/${{ matrix.app }}:ci-${{ github.sha }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+  # ---------------------------------------------------------------------------
+  # Dependency audit: blocks on high/critical, moderate is reported only.
+  # ---------------------------------------------------------------------------
+  audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Full report (informational, includes moderate)
+        continue-on-error: true
+        run: npm audit --audit-level=moderate
+      - name: Gate on high/critical (production deps, reviewed allowlist)
+        run: node .github/scripts/audit-gate.mjs
+      - name: Gate on high/critical (e2e tooling)
+        if: hashFiles('tests/e2e/package-lock.json') != ''
+        working-directory: tests/e2e
+        run: npm audit --audit-level=high
+
+  # ---------------------------------------------------------------------------
+  # Single required status check for branch protection.
+  # ---------------------------------------------------------------------------
+  ci-ok:
+    name: CI OK
+    if: always()
+    needs: [changes, api, web, api-integration, e2e, docker, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify all required jobs succeeded or were skipped
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          if jq -e 'any(.[]; . == "failure" or . == "cancelled")' <<<"$RESULTS" >/dev/null; then
+            echo "::error::One or more CI jobs failed"; exit 1
+          fi

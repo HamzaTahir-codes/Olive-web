@@ -1,0 +1,29 @@
+{
+  "$comment": "High/critical advisories accepted in production dependencies. Every entry needs a reason and an expiry; expired entries fail CI again so they get re-reviewed. Used by .github/scripts/audit-gate.mjs.",
+  "advisories": [
+    {
+      "id": "GHSA-7589-6fvf-x4pw",
+      "package": "effect",
+      "reason": "Transitive dependency of the Prisma CLI config loader (@prisma/config), only executed when running migrations/generate against our own trusted config. Not reachable from request input. Fix requires the Prisma 8 major upgrade; npm overrides cannot replace the pinned version.",
+      "expires": "2027-03-31"
+    },
+    {
+      "id": "GHSA-ggr8-5vv4-36mx",
+      "package": "deepmerge-ts",
+      "reason": "Same path as above (@prisma/config, migrate/generate time only, trusted input). Fixed by the Prisma 8 upgrade.",
+      "expires": "2027-03-31"
+    },
+    {
+      "id": "GHSA-6g55-p6wh-862q",
+      "package": "postcss",
+      "reason": "PostCSS copy bundled inside next (8.4.31), used only at build time on our own CSS. Not present in the request path. Fix requires the Next 16 major upgrade.",
+      "expires": "2027-03-31"
+    },
+    {
+      "id": "GHSA-r28c-9q8g-f849",
+      "package": "postcss",
+      "reason": "Same bundled next/postcss copy, build time only on trusted source maps. Fixed by the Next 16 upgrade.",
+      "expires": "2027-03-31"
+    }
+  ]
+}

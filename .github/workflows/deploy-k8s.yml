@@ -1,0 +1,218 @@
+name: Deploy to Kubernetes (reusable)
+
+# Called by cd.yml. One job per environment so GitHub Environment protection
+# rules (required reviewers, wait timers, branch policies) gate the deploy.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment name (staging | production)
+        type: string
+        required: true
+      overlay:
+        description: Kustomize overlay directory
+        type: string
+        required: true
+      image_tag:
+        description: Image tag to deploy (git sha)
+        type: string
+        required: true
+      smoke_read_only:
+        description: Run the k6 smoke test without cart writes / logins
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.meta.outputs.base_url }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
+      BASE_URL: ${{ vars.BASE_URL }}
+      K8S_NAMESPACE: ${{ vars.K8S_NAMESPACE }}
+      K8S_API_IMAGE_NAME: ${{ vars.K8S_API_IMAGE_NAME }}
+      K8S_WEB_IMAGE_NAME: ${{ vars.K8S_WEB_IMAGE_NAME }}
+      K8S_API_DEPLOYMENT: ${{ vars.K8S_API_DEPLOYMENT }}
+      ECR_REPOSITORY_API: ${{ vars.ECR_REPOSITORY_API || 'olivia/api' }}
+      ECR_REPOSITORY_WEB: ${{ vars.ECR_REPOSITORY_WEB || 'olivia/web' }}
+      ROLLOUT_TIMEOUT: ${{ vars.ROLLOUT_TIMEOUT || '10m' }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      OVERLAY: ${{ inputs.overlay }}
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Metadata
+        id: meta
+        run: |
+          [ -n "$EKS_CLUSTER_NAME" ] || { echo "::error::vars.EKS_CLUSTER_NAME is not set for environment ${{ inputs.environment }}"; exit 1; }
+          [ -n "$BASE_URL" ] || { echo "::error::vars.BASE_URL is not set for environment ${{ inputs.environment }}"; exit 1; }
+          [ -d "$OVERLAY" ] || { echo "::error::Overlay $OVERLAY not found"; exit 1; }
+          echo "base_url=$BASE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: gha-deploy-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: azure/setup-kubectl@v4
+      - uses: imranismail/setup-kustomize@v2
+
+      - name: Configure kubeconfig
+        run: aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
+
+      - name: Resolve image URIs (and verify they exist in ECR)
+        run: |
+          for repo in "$ECR_REPOSITORY_API" "$ECR_REPOSITORY_WEB"; do
+            aws ecr describe-images --repository-name "$repo" --image-ids imageTag="$IMAGE_TAG" >/dev/null \
+              || { echo "::error::$repo:$IMAGE_TAG not found in ECR"; exit 1; }
+          done
+          api_uri=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY_API" --query 'repositories[0].repositoryUri' --output text)
+          web_uri=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY_WEB" --query 'repositories[0].repositoryUri' --output text)
+          echo "API_IMAGE=$api_uri:$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "WEB_IMAGE=$web_uri:$IMAGE_TAG" >> "$GITHUB_ENV"
+
+      - name: Set images in overlay and render manifests
+        run: |
+          set -euo pipefail
+          # Image names as written in the base manifests. Auto-detected unless overridden by vars.
+          names=$(kustomize build "$OVERLAY" | yq -N -r 'select(.kind == "Deployment" or .kind == "Job" or .kind == "CronJob" or .kind == "StatefulSet") | .. | select(tag == "!!map") | select(has("image")) | .image' | sed 's/[:@].*$//' | sort -u)
+          echo "Images referenced by overlay:"; echo "$names"
+          api_name="${K8S_API_IMAGE_NAME:-$(grep -E '(^|[/_-])api$' <<<"$names" | head -1 || true)}"
+          web_name="${K8S_WEB_IMAGE_NAME:-$(grep -E '(^|[/_-])web$' <<<"$names" | head -1 || true)}"
+          [ -n "$api_name" ] || { echo "::error::Could not detect API image name; set vars.K8S_API_IMAGE_NAME"; exit 1; }
+          [ -n "$web_name" ] || { echo "::error::Could not detect web image name; set vars.K8S_WEB_IMAGE_NAME"; exit 1; }
+          (cd "$OVERLAY" && kustomize edit set image "$api_name=$API_IMAGE" "$web_name=$WEB_IMAGE")
+          kustomize build "$OVERLAY" > "$RUNNER_TEMP/rendered.yaml"
+
+          # Namespace + API deployment (the migration Job copies its pod spec).
+          api_deploy="${K8S_API_DEPLOYMENT:-$(API_IMAGE="$API_IMAGE" yq -N -r 'select(.kind == "Deployment") | select(.spec.template.spec.containers[].image == env(API_IMAGE)) | .metadata.name' "$RUNNER_TEMP/rendered.yaml" | grep -v -i worker | head -1 || true)}"
+          [ -n "$api_deploy" ] || { echo "::error::Could not find the API Deployment in rendered manifests; set vars.K8S_API_DEPLOYMENT"; exit 1; }
+          ns="${K8S_NAMESPACE:-$(API_DEPLOY="$api_deploy" yq -N -r 'select(.kind == "Deployment" and .metadata.name == env(API_DEPLOY)) | .metadata.namespace // ""' "$RUNNER_TEMP/rendered.yaml" | head -1)}"
+          ns="${ns:-default}"
+          deployments=$(yq -N -r 'select(.kind == "Deployment") | .metadata.name' "$RUNNER_TEMP/rendered.yaml" | xargs)
+          {
+            echo "API_DEPLOYMENT=$api_deploy"
+            echo "NAMESPACE=$ns"
+            echo "DEPLOYMENTS=$deployments"
+          } | tee -a "$GITHUB_ENV"
+
+      - name: Upload rendered manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-${{ inputs.environment }}-${{ inputs.image_tag }}
+          path: ${{ runner.temp }}/rendered.yaml
+          retention-days: 30
+
+      - name: Validate against the API server (dry run)
+        run: kubectl apply --dry-run=server -f "$RUNNER_TEMP/rendered.yaml"
+
+      - name: Record current state (for rollback)
+        run: |
+          existing=""
+          for d in $DEPLOYMENTS; do
+            if kubectl -n "$NAMESPACE" get deployment "$d" >/dev/null 2>&1; then
+              existing="$existing $d"
+              img=$(kubectl -n "$NAMESPACE" get deployment "$d" -o jsonpath='{.spec.template.spec.containers[*].image}')
+              echo "- \`$d\` before: \`$img\`" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "PRE_EXISTING=${existing# }" >> "$GITHUB_ENV"
+
+      - name: Apply config objects (ConfigMaps/Secrets/ServiceAccounts) needed by migrations
+        run: |
+          yq 'select(.kind == "Namespace" or .kind == "ConfigMap" or .kind == "Secret" or .kind == "ServiceAccount" or .kind == "ExternalSecret")' \
+            "$RUNNER_TEMP/rendered.yaml" > "$RUNNER_TEMP/config.yaml"
+          if [ -s "$RUNNER_TEMP/config.yaml" ]; then kubectl apply -f "$RUNNER_TEMP/config.yaml"; fi
+
+      - name: Run database migration Job (prisma migrate deploy)
+        run: bash .github/scripts/run-migration-job.sh "$RUNNER_TEMP/rendered.yaml" "$API_DEPLOYMENT" "$NAMESPACE" "$API_IMAGE"
+
+      - name: Apply manifests
+        run: |
+          echo "APPLIED=true" >> "$GITHUB_ENV"
+          kubectl apply -f "$RUNNER_TEMP/rendered.yaml"
+
+      - name: Wait for rollouts
+        run: |
+          for d in $DEPLOYMENTS; do
+            echo "::group::rollout status $d"
+            kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout="$ROLLOUT_TIMEOUT"
+            echo "::endgroup::"
+          done
+
+      - name: Health check via load balancer
+        run: bash .github/scripts/wait-for-url.sh "${BASE_URL%/}/api/v1/health" 120
+
+      - uses: grafana/setup-k6-action@v1
+
+      - name: k6 smoke test
+        run: k6 run --summary-export "$RUNNER_TEMP/k6-smoke-summary.json" tests/load/smoke.js
+        env:
+          SMOKE_READ_ONLY: ${{ inputs.smoke_read_only }}
+          SMOKE_DURATION: 1m
+          K6_NO_USAGE_REPORT: "true"
+
+      - name: Upload k6 summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-smoke-${{ inputs.environment }}-${{ inputs.image_tag }}
+          path: ${{ runner.temp }}/k6-smoke-summary.json
+          if-no-files-found: ignore
+
+      # -----------------------------------------------------------------------
+      # Automatic rollback. NOTE: migrations are NOT rolled back - all schema
+      # changes must be backwards compatible (expand/contract).
+      # -----------------------------------------------------------------------
+      - name: Roll back on failure
+        if: failure() && env.APPLIED == 'true'
+        run: |
+          echo "::warning::Deployment failed - rolling back: $PRE_EXISTING"
+          for d in $PRE_EXISTING; do
+            kubectl -n "$NAMESPACE" rollout undo "deployment/$d" || true
+          done
+          for d in $PRE_EXISTING; do
+            kubectl -n "$NAMESPACE" rollout status "deployment/$d" --timeout="$ROLLOUT_TIMEOUT" || true
+          done
+          echo "### :rewind: Rolled back ${{ inputs.environment }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl -n "$NAMESPACE" get pods -o wide || true
+          kubectl -n "$NAMESPACE" get events --sort-by=.lastTimestamp | tail -50 || true
+
+      - name: Summary
+        if: success()
+        run: |
+          {
+            echo "### :rocket: Deployed to ${{ inputs.environment }}"
+            echo "- API: \`$API_IMAGE\`"
+            echo "- Web: \`$WEB_IMAGE\`"
+            echo "- URL: $BASE_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Slack notification
+        if: always() && env.SLACK_WEBHOOK_URL != ''
+        env:
+          STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$STATUS" in success) icon=":white_check_mark:";; cancelled) icon=":no_entry_sign:";; *) icon=":x:";; esac
+          text="$icon Olivia Market deploy to *${{ inputs.environment }}* $STATUS - \`${IMAGE_TAG:0:7}\` by ${GITHUB_ACTOR} (<$RUN_URL|run>)"
+          jq -n --arg text "$text" '{text: $text}' | curl -sS -X POST -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK_URL" || true

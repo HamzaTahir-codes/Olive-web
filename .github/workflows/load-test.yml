@@ -1,0 +1,128 @@
+name: Load test (k6)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_url:
+        description: Base URL of the environment (e.g. https://staging.olivia.example). API is expected at <url>/api/v1
+        type: string
+        required: true
+      scenario:
+        description: k6 scenario
+        type: choice
+        default: smoke
+        options: [smoke, browse, checkout, stress, spike, soak]
+      mode:
+        description: "local = run on the GitHub runner (good to ~1-2k VUs); cloud = Grafana Cloud k6 (needed for 10k VUs)"
+        type: choice
+        default: local
+        options: [local, cloud]
+      peak_vus:
+        description: Override peak VUs (optional; stress default 10000)
+        type: string
+        default: ""
+      duration:
+        description: Override hold/steady duration, e.g. 10m (optional)
+        type: string
+        default: ""
+      runner:
+        description: Runner label (use a large/self-hosted runner for heavy local runs)
+        type: string
+        default: ubuntu-latest
+      allow_production:
+        description: I understand this may target PRODUCTION
+        type: boolean
+        default: false
+
+concurrency:
+  group: load-test-${{ inputs.target_url }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  k6:
+    name: k6 ${{ inputs.scenario }} (${{ inputs.mode }}) -> ${{ inputs.target_url }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      BASE_URL: ${{ inputs.target_url }}
+      PEAK_VUS: ${{ inputs.peak_vus }}
+      HOLD: ${{ inputs.duration }}
+      K6_NO_USAGE_REPORT: "true"
+      PROD_URL: ${{ vars.PRODUCTION_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard against accidental production runs
+        env:
+          ALLOW: ${{ inputs.allow_production }}
+        run: |
+          if [ -n "$PROD_URL" ] && [ "${BASE_URL%/}" = "${PROD_URL%/}" ] && [ "$ALLOW" != "true" ]; then
+            echo "::error::Target is production; re-run with allow_production=true if this is intended."
+            exit 1
+          fi
+          case "$BASE_URL" in http://*|https://*) ;; *) echo "::error::target_url must start with http(s)://"; exit 1;; esac
+
+      - name: Tune runner network limits
+        if: inputs.mode == 'local' && runner.os == 'Linux'
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_port_range="1024 65535" || true
+          sudo sysctl -w net.ipv4.tcp_tw_reuse=1 || true
+          sudo sysctl -w net.core.somaxconn=65535 || true
+          ulimit -n 250000 || true
+
+      - uses: grafana/setup-k6-action@v1
+
+      - name: Run k6 locally
+        if: inputs.mode == 'local'
+        run: |
+          ulimit -n 250000 || true
+          mkdir -p k6-results
+          k6 run \
+            --summary-export "k6-results/summary-${{ inputs.scenario }}.json" \
+            --out "json=k6-results/metrics-${{ inputs.scenario }}.json.gz" \
+            "tests/load/${{ inputs.scenario }}.js"
+
+      - name: Run k6 in Grafana Cloud
+        if: inputs.mode == 'cloud'
+        env:
+          K6_CLOUD_TOKEN: ${{ secrets.K6_CLOUD_TOKEN }}
+          K6_CLOUD_PROJECT_ID: ${{ vars.K6_CLOUD_PROJECT_ID }}
+        run: |
+          [ -n "$K6_CLOUD_TOKEN" ] || { echo "::error::secrets.K6_CLOUD_TOKEN is required for cloud mode"; exit 1; }
+          mkdir -p k6-results
+          k6 cloud run \
+            -e BASE_URL="$BASE_URL" -e PEAK_VUS="$PEAK_VUS" -e HOLD="$HOLD" -e K6_CLOUD_PROJECT_ID="$K6_CLOUD_PROJECT_ID" \
+            "tests/load/${{ inputs.scenario }}.js" | tee "k6-results/cloud-${{ inputs.scenario }}.log"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-${{ inputs.scenario }}-${{ github.run_id }}
+          path: k6-results
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Job summary
+        if: always() && inputs.mode == 'local'
+        run: |
+          f="k6-results/summary-${{ inputs.scenario }}.json"
+          [ -f "$f" ] || exit 0
+          {
+            echo "### k6 \`${{ inputs.scenario }}\` against $BASE_URL"
+            echo "| metric | value |"
+            echo "|---|---|"
+            jq -r '.metrics as $m |
+              [
+                ["http_reqs (count)", ($m.http_reqs.count // 0)],
+                ["http_reqs (rate/s)", (($m.http_reqs.rate // 0) * 100 | round / 100)],
+                ["http_req_duration p95 (ms)", (($m.http_req_duration["p(95)"] // 0) | round)],
+                ["http_req_duration p99 (ms)", (($m.http_req_duration["p(99)"] // 0) | round)],
+                ["http_req_failed (rate)", ($m.http_req_failed.value // 0)],
+                ["checks (pass rate)", ($m.checks.value // 0)],
+                ["vus_max", ($m.vus_max.value // $m.vus_max.max // 0)]
+              ][] | "| \(.[0]) | \(.[1]) |"' "$f"
+          } >> "$GITHUB_STEP_SUMMARY"
