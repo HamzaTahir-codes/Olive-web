@@ -186,6 +186,7 @@ jobs:
       PORT: "4000"
       DATABASE_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
       DATABASE_READ_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DIRECT_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
       REDIS_URL: redis://localhost:6379
       JWT_ACCESS_SECRET: ci-access-secret-not-for-production-0123456789
       JWT_REFRESH_SECRET: ci-refresh-secret-not-for-production-0123456789
@@ -279,6 +280,7 @@ jobs:
       PORT: "4000"
       DATABASE_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
       DATABASE_READ_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
+      DIRECT_URL: postgresql://olivia:olivia@localhost:5432/olivia_test?schema=public
       REDIS_URL: redis://localhost:6379
       JWT_ACCESS_SECRET: ci-access-secret-not-for-production-0123456789
       JWT_REFRESH_SECRET: ci-refresh-secret-not-for-production-0123456789
@@ -405,7 +407,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.app }}
           cache-to: type=gha,mode=max,scope=${{ matrix.app }}
       - name: Trivy scan (SARIF report, non-blocking)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: olivia/${{ matrix.app }}:ci-${{ github.sha }}
           format: sarif
@@ -420,7 +422,7 @@ jobs:
           sarif_file: trivy-${{ matrix.app }}.sarif
           category: trivy-${{ matrix.app }}
       - name: Trivy gate (fail on fixable CRITICAL/HIGH)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_SKIP_DB_UPDATE: "true"
         with:
@@ -445,8 +447,8 @@ jobs:
       - name: Full report (informational, includes moderate)
         continue-on-error: true
         run: npm audit --audit-level=moderate
-      - name: Gate on high/critical (production deps)
-        run: npm audit --audit-level=high --omit=dev
+      - name: Gate on high/critical (production deps, reviewed allowlist)
+        run: node .github/scripts/audit-gate.mjs
       - name: Gate on high/critical (e2e tooling)
         if: hashFiles('tests/e2e/package-lock.json') != ''
         working-directory: tests/e2e
