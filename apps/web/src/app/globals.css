@@ -1,0 +1,41 @@
+@import '@olivia/design-tokens/tokens.css';
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    @apply bg-canvas text-fg font-sans antialiased;
+    text-rendering: optimizeLegibility;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body {
+    @apply bg-canvas text-fg min-h-dvh;
+  }
+  h1,
+  h2 {
+    @apply font-display;
+    font-optical-sizing: auto;
+  }
+  :focus-visible {
+    @apply outline-none ring-2 ring-ring ring-offset-2 ring-offset-canvas;
+  }
+  ::selection {
+    @apply bg-accent/40 text-fg;
+  }
+  mark {
+    @apply rounded-xs bg-accent-subtle text-fg;
+  }
+}
+
+@layer utilities {
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+  .prose-olive p + p {
+    margin-top: 1em;
+  }
+}
