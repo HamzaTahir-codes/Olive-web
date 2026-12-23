@@ -1,0 +1,73 @@
+name: Bug report
+description: Something is broken in Olivia Market
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: Thanks for reporting! Please do not include passwords, tokens or customer personal data.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Storefront (browse / search / product)
+        - Cart & checkout
+        - Customer account / orders
+        - Vendor portal
+        - Admin
+        - API
+        - Infrastructure / deployment
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options: [Production, Staging, Local (docker compose), CI]
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Include the error message / HTTP status and error code (e.g. `OUT_OF_STOCK`) if any.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Go to ...
+        2. Click ...
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: dropdown
+    id: role
+    attributes:
+      label: User role
+      options: [Guest, Customer, Vendor, Admin, N/A]
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Image tag or git sha if known
+  - type: input
+    id: browser
+    attributes:
+      label: Browser & device
+      placeholder: e.g. Chrome 131 on Android
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, request IDs, screenshots
+      render: shell

@@ -1,0 +1,86 @@
+version: 2
+
+updates:
+  # Root npm workspaces (apps/*, packages/*) share one package-lock.json.
+  - package-ecosystem: npm
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+      timezone: Etc/UTC
+    open-pull-requests-limit: 10
+    versioning-strategy: increase-if-necessary
+    labels: [dependencies, javascript]
+    commit-message:
+      prefix: "chore(deps)"
+      prefix-development: "chore(deps-dev)"
+    groups:
+      prisma:
+        patterns: ["prisma", "@prisma/*"]
+      fastify:
+        patterns: ["fastify", "@fastify/*"]
+      nextjs-react:
+        patterns: ["next", "react", "react-dom", "@types/react*", "eslint-config-next"]
+      lint-and-types:
+        dependency-type: development
+        patterns: ["eslint*", "@typescript-eslint/*", "typescript", "prettier*", "@types/*"]
+      testing:
+        patterns: ["vitest", "@vitest/*", "@testing-library/*"]
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  # Playwright e2e suite (standalone package, not a workspace).
+  - package-ecosystem: npm
+    directory: "/tests/e2e"
+    schedule:
+      interval: weekly
+      day: monday
+    labels: [dependencies, testing]
+    commit-message:
+      prefix: "chore(e2e-deps)"
+    groups:
+      playwright:
+        patterns: ["*"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    labels: [dependencies, ci]
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - "/apps/api"
+      - "/apps/web"
+      - "/infra/docker/**"
+    schedule:
+      interval: weekly
+      day: monday
+    labels: [dependencies, docker]
+    commit-message:
+      prefix: "chore(docker)"
+    ignore:
+      # Stay on the Node 22 LTS line (docs/ARCHITECTURE.md); bump majors deliberately.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: terraform
+    directories:
+      - "/infra/terraform"
+      - "/infra/terraform/**"
+    schedule:
+      interval: weekly
+      day: monday
+    labels: [dependencies, infrastructure]
+    commit-message:
+      prefix: "chore(terraform)"
+    groups:
+      terraform-providers:
+        patterns: ["*"]

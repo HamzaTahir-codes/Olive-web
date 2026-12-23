@@ -1,0 +1,165 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      skip_production:
+        description: Stop after staging (do not request production approval)
+        type: boolean
+        default: false
+
+# Never cancel an in-flight deployment; queue instead.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build once, push to ECR. Tags: full git sha (immutable, used for deploys)
+  # plus the semver version (without leading "v") on tag pushes.
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build & push (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - app: api
+            repository: ${{ vars.ECR_REPOSITORY_API || 'olivia/api' }}
+          - app: web
+            repository: ${{ vars.ECR_REPOSITORY_WEB || 'olivia/web' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ECR_PUSH_ROLE_ARN }}
+          role-session-name: gha-ecr-push-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Compute tags
+        id: tags
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPOSITORY: ${{ matrix.repository }}
+        run: |
+          image="$REGISTRY/$REPOSITORY"
+          tags="$image:$GITHUB_SHA"
+          version=""
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags="$tags,$image:$version"
+          fi
+          exists=false
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$GITHUB_SHA" >/dev/null 2>&1; then
+            exists=true
+          fi
+          {
+            echo "image=$image"
+            echo "tags=$tags"
+            echo "version=$version"
+            echo "exists=$exists"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      # A tag push of a commit already built from main: promote the existing
+      # image (same digest) instead of rebuilding. Works with immutable ECR tags.
+      - name: Promote existing image to semver tag
+        if: steps.tags.outputs.exists == 'true' && steps.tags.outputs.version != ''
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+          VERSION: ${{ steps.tags.outputs.version }}
+        run: |
+          if aws ecr describe-images --repository-name "$REPOSITORY" --image-ids imageTag="$VERSION" >/dev/null 2>&1; then
+            echo "Tag $VERSION already present"; exit 0
+          fi
+          manifest=$(aws ecr batch-get-image --repository-name "$REPOSITORY" --image-ids imageTag="$GITHUB_SHA" \
+            --query 'images[0].imageManifest' --output text)
+          media_type=$(aws ecr batch-get-image --repository-name "$REPOSITORY" --image-ids imageTag="$GITHUB_SHA" \
+            --query 'images[0].imageManifestMediaType' --output text)
+          aws ecr put-image --repository-name "$REPOSITORY" --image-tag "$VERSION" \
+            --image-manifest "$manifest" --image-manifest-media-type "$media_type" >/dev/null
+          echo "Promoted $GITHUB_SHA -> $VERSION"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.tags.outputs.exists != 'true'
+
+      - name: Build & push
+        if: steps.tags.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/${{ matrix.app }}/Dockerfile
+          push: true
+          provenance: false
+          platforms: linux/amd64
+          tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.tags.outputs.version || github.sha }}
+          build-args: |
+            NEXT_PUBLIC_API_URL=/api/v1
+            GIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.app }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.app }}
+
+      - name: Summary
+        env:
+          APP: ${{ matrix.app }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          echo "- \`$APP\` -> $TAGS" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Staging: migrate -> apply -> rollout -> k6 smoke; auto rollback on failure.
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy staging
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-k8s.yml
+    with:
+      environment: staging
+      overlay: infra/k8s/overlays/staging
+      image_tag: ${{ github.sha }}
+      smoke_read_only: false
+    secrets: inherit
+
+  # ---------------------------------------------------------------------------
+  # Production: gated by the "production" GitHub Environment (required reviewers).
+  # ---------------------------------------------------------------------------
+  deploy-production:
+    name: Deploy production
+    needs: deploy-staging
+    if: github.event_name != 'workflow_dispatch' || !inputs.skip_production
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy-k8s.yml
+    with:
+      environment: production
+      overlay: infra/k8s/overlays/production
+      image_tag: ${{ github.sha }}
+      smoke_read_only: true
+    secrets: inherit

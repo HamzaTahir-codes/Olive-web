@@ -1,0 +1,31 @@
+# Olivia Market code owners - ownership mirrors docs/ARCHITECTURE.md.
+# NOTE: replace the placeholder team slugs below with real GitHub teams
+# in your organization before enabling "Require review from Code Owners".
+
+# Default: platform lead
+*                               @olivia-market/leads
+
+# Architecture & API contract (Lead)
+/docs/*.md                      @olivia-market/leads
+/package.json                   @olivia-market/leads
+/package-lock.json              @olivia-market/leads @olivia-market/backend @olivia-market/frontend
+
+# Applications
+/apps/api/                      @olivia-market/backend
+/apps/web/                      @olivia-market/frontend
+
+# Design system
+/packages/design-tokens/        @olivia-market/design
+/docs/design/                   @olivia-market/design
+
+# Infrastructure / DevOps
+/infra/                         @olivia-market/devops
+/docker-compose*.yml            @olivia-market/devops
+
+# CI/CD & quality
+/.github/                       @olivia-market/devops
+/tests/load/                    @olivia-market/devops
+/tests/e2e/                     @olivia-market/devops @olivia-market/frontend
+
+# Database schema changes need a backend + devops review (migrations run on deploy)
+/apps/api/prisma/               @olivia-market/backend @olivia-market/devops
