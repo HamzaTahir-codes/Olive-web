@@ -1,0 +1,21 @@
+{
+  "name": "olivia-market",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Olivia Market — multi-vendor marketplace for olives and olive products",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev:api": "npm run dev -w @olivia/api",
+    "dev:web": "npm run dev -w @olivia/web",
+    "build": "npm run build --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present"
+  }
+}
