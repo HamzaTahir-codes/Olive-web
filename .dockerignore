@@ -1,0 +1,43 @@
+# Build context is the repo root for both apps/api and apps/web images.
+# Keep it small: everything below is excluded from `docker build` context.
+
+**/node_modules
+**/.next
+**/.next-build
+**/dist
+**/out
+**/coverage
+**/.turbo
+**/*.log
+**/npm-debug.log*
+**/.DS_Store
+**/*.tsbuildinfo
+
+# VCS / editors / CI
+.git
+.gitignore
+.github
+.vscode
+.idea
+
+# Secrets & local env (never bake into images)
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+
+# Infra / docs / tests are not needed inside app images
+infra
+docs
+tests
+docker-compose*.yml
+**/Dockerfile*
+.dockerignore
+
+# Terraform artifacts
+**/.terraform
+**/*.tfstate*

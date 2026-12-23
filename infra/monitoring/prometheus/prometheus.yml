@@ -1,0 +1,101 @@
+# Standalone Prometheus scrape config (in-cluster, Kubernetes service discovery).
+# With kube-prometheus-stack, the ServiceMonitor in infra/k8s/base replaces the
+# `olivia-api` job and alerts.yml is loaded via `additionalPrometheusRulesMap`.
+#
+# Expected metrics:
+#   api      : prom-client / fastify-metrics on :4000/metrics
+#              http_request_duration_seconds_{bucket,sum,count}{method,route,status_code}
+#              nodejs_eventloop_lag_seconds, process_*, nodejs_heap_*
+#   ingress  : ingress-nginx controller (nginx_ingress_controller_*)
+#   postgres : postgres_exporter (pg_stat_database_*, pg_settings_max_connections)
+#   redis    : redis_exporter (redis_memory_used_bytes, redis_memory_max_bytes, ...)
+#   k8s      : kube-state-metrics + cAdvisor (kubelet)
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 30s
+  external_labels:
+    cluster: olivia-production
+
+rule_files:
+  - /etc/prometheus/rules/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # API pods (only pods behind the `api` Service, port name `http`)
+  - job_name: olivia-api
+    metrics_path: /metrics
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names: [olivia]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name]
+        regex: api
+        action: keep
+      - source_labels: [__meta_kubernetes_endpoint_port_name]
+        regex: http
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - target_label: service
+        replacement: api
+
+  # ingress-nginx controller metrics (:10254)
+  - job_name: ingress-nginx
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [ingress-nginx]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+        regex: ingress-nginx
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_number]
+        regex: "10254"
+        action: keep
+
+  # Exporters annotated with prometheus.io/scrape=true (postgres_exporter, redis_exporter)
+  - job_name: annotated-pods
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        regex: "true"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        regex: (.+)
+        target_label: __metrics_path__
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - source_labels: [__meta_kubernetes_namespace]
+        target_label: namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+
+  - job_name: kube-state-metrics
+    static_configs:
+      - targets: ["kube-state-metrics.kube-system.svc:8080"]
+
+  - job_name: kubelet-cadvisor
+    scheme: https
+    metrics_path: /metrics/cadvisor
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      insecure_skip_verify: true
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node

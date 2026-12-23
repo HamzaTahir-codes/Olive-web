@@ -1,0 +1,424 @@
+# =============================================================================
+# Olivia Market — local full stack (prod-like topology)
+#
+#   browser --> nginx :80 --+--> web  x2  (Next.js standalone, :3000)
+#                           +--> api  x3  (Fastify, :4000) --> pgbouncer :6432 --> postgres :5432
+#                                worker x2 (BullMQ)        --> redis :6379, minio :9000, mailhog :1025
+#
+#   docker compose up -d --build            # start everything
+#   docker compose up -d --scale api=5      # scale a tier (nginx picks new replicas up within 10s)
+#   docker compose logs -f api              # tail
+#
+# All values have safe local defaults; override in a root `.env` (see .env.example).
+# Production-ish overrides: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# =============================================================================
+
+name: olivia
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# --- Shared API/worker environment (api image) -------------------------------
+x-api-env: &api-env
+  NODE_ENV: ${NODE_ENV:-production}
+  PORT: "4000"
+  # Runtime traffic goes through PgBouncer (transaction pooling) => pgbouncer=true
+  # disables Prisma prepared statements. connection_limit is PER REPLICA.
+  DATABASE_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@pgbouncer:6432/${POSTGRES_DB:-olivia}?pgbouncer=true&connection_limit=${API_DB_POOL_SIZE:-10}&pool_timeout=20
+  DATABASE_READ_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@pgbouncer:6432/${POSTGRES_DB:-olivia}?pgbouncer=true&connection_limit=${API_DB_POOL_SIZE:-10}&pool_timeout=20
+  # Direct (non-pooled) URL — only for Prisma `directUrl` / migrations.
+  DIRECT_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@postgres:5432/${POSTGRES_DB:-olivia}
+  REDIS_URL: redis://redis:6379
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-dev-access-secret-change-me-0123456789abcdef}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-refresh-secret-change-me-0123456789abcdef}
+  STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+  STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+  S3_ENDPOINT: http://minio:9000
+  # Browser-reachable endpoint for presigned URLs (API should presign with this
+  # if it supports it; otherwise presigned uploads from the browser hit minio:9000).
+  S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:9000}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_FORCE_PATH_STYLE: "true"
+  S3_BUCKET: ${S3_BUCKET:-olivia-media}
+  S3_ACCESS_KEY: ${MINIO_ROOT_USER:-olivia}
+  S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-olivia-minio-secret}
+  S3_PUBLIC_URL: ${S3_PUBLIC_URL:-http://localhost:9000/olivia-media}
+  SMTP_HOST: mailhog
+  SMTP_PORT: "1025"
+  MAIL_FROM: ${MAIL_FROM:-Olivia Market <no-reply@olivia.test>}
+  WEB_URL: ${WEB_URL:-http://localhost}
+  PLATFORM_COMMISSION_PCT: ${PLATFORM_COMMISSION_PCT:-10}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  # Heap sized for the 512M local container limit.
+  NODE_OPTIONS: --max-old-space-size=384
+  # Trust X-Forwarded-* from nginx (Fastify trustProxy)
+  TRUST_PROXY: "true"
+
+x-api-build: &api-build
+  context: .
+  dockerfile: apps/api/Dockerfile
+
+x-node-healthcheck-api: &api-healthcheck
+  # node:22 has global fetch — no curl/wget needed in the image.
+  test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+  interval: 10s
+  timeout: 5s
+  retries: 5
+  start_period: 30s
+
+services:
+  # ---------------------------------------------------------------- data tier
+  postgres:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1G }
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-olivia}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-olivia}
+      POSTGRES_DB: ${POSTGRES_DB:-olivia}
+      # pgbouncer authenticates with scram against this
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - log_min_duration_statement=500
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${POSTGRES_HOST_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  pgbouncer:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 128M }
+    image: ${PGBOUNCER_IMAGE:-edoburu/pgbouncer:latest}
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${POSTGRES_USER:-olivia}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-olivia}
+      DB_NAME: ${POSTGRES_DB:-olivia}
+      LISTEN_PORT: "6432"
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "2000"
+      DEFAULT_POOL_SIZE: "40"
+      MIN_POOL_SIZE: "5"
+      RESERVE_POOL_SIZE: "10"
+      MAX_DB_CONNECTIONS: "150"
+      SERVER_RESET_QUERY: ""
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PGBOUNCER_HOST_PORT:-6432}:6432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 >/dev/null 2>&1 || nc -z 127.0.0.1 6432"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  redis:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 640M }
+    image: redis:7-alpine
+    # BullMQ requires maxmemory-policy=noeviction (queues must never be evicted).
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - ${REDIS_MAXMEMORY:-512mb}
+      - --maxmemory-policy
+      - noeviction
+      - --tcp-keepalive
+      - "60"
+    volumes:
+      - redisdata:/data
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  # S3-compatible object storage. MinIO's images are no longer published on Docker Hub/quay,
+  # so local dev uses RustFS (Apache-2.0, S3/MinIO-compatible). The service keeps the name
+  # `minio` so S3_ENDPOINT=http://minio:9000 stays unchanged. Console: http://localhost:9001
+  minio:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512M }
+    image: ${S3_LOCAL_IMAGE:-rustfs/rustfs:latest}
+    environment:
+      RUSTFS_ACCESS_KEY: ${MINIO_ROOT_USER:-olivia}
+      RUSTFS_SECRET_KEY: ${MINIO_ROOT_PASSWORD:-olivia-minio-secret}
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CORS_ALLOWED_ORIGINS: "*"
+      RUSTFS_VOLUMES: /data
+    volumes:
+      - miniodata:/data
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9000 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  # One-shot: create the public-read media bucket (idempotent).
+  minio-init:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 256M }
+    image: amazon/aws-cli:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-olivia}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-olivia-minio-secret}
+      AWS_DEFAULT_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-olivia-media}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        S3="aws --endpoint-url http://minio:9000 s3api"
+        for i in $$(seq 1 30); do $$S3 list-buckets >/dev/null 2>&1 && break; sleep 2; done
+        $$S3 head-bucket --bucket "$$S3_BUCKET" 2>/dev/null || $$S3 create-bucket --bucket "$$S3_BUCKET"
+        $$S3 put-bucket-policy --bucket "$$S3_BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":[\"*\"]},\"Action\":[\"s3:GetObject\"],\"Resource\":[\"arn:aws:s3:::$$S3_BUCKET/*\"]}]}"
+        echo "bucket $$S3_BUCKET ready (public-read)"
+    restart: "no"
+    logging: *default-logging
+    networks: [olivia]
+
+  mailhog:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 64M }
+    image: mailhog/mailhog:latest
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8025/ || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  # ---------------------------------------------------------------- app tier
+  # One-shot: migrations go DIRECT to postgres (PgBouncer transaction mode breaks
+  # advisory locks / prepared statements used by `prisma migrate`).
+  migrate:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512M }
+    build: *api-build
+    image: ${API_IMAGE:-olivia/api:local}
+    environment:
+      <<: *api-env
+      DATABASE_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@postgres:5432/${POSTGRES_DB:-olivia}
+      DATABASE_READ_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@postgres:5432/${POSTGRES_DB:-olivia}
+      RUN_SEED: ${RUN_SEED:-true}
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        npx prisma migrate deploy
+        if [ "$$RUN_SEED" = "true" ]; then npm run db:seed; fi
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: "no"
+    logging: *default-logging
+    networks: [olivia]
+
+  api:
+    build: *api-build
+    image: ${API_IMAGE:-olivia/api:local}
+    command: ["node", "dist/server.js"]
+    environment:
+      <<: *api-env
+    expose: ["4000"]
+    deploy:
+      replicas: 3
+      resources:
+        limits: { cpus: "1", memory: 512M }
+        reservations: { memory: 256M }
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck: *api-healthcheck
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  worker:
+    build: *api-build
+    image: ${API_IMAGE:-olivia/api:local}
+    command: ["node", "dist/worker.js"]
+    environment:
+      <<: *api-env
+      # Workers need fewer DB connections than the HTTP tier.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-olivia}:${POSTGRES_PASSWORD:-olivia}@pgbouncer:6432/${POSTGRES_DB:-olivia}?pgbouncer=true&connection_limit=${WORKER_DB_POOL_SIZE:-5}&pool_timeout=20
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "1", memory: 384M }
+        reservations: { memory: 192M }
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailhog:
+        condition: service_healthy
+    # No HTTP surface: liveness == process alive (BullMQ worker exits on fatal error,
+    # restart policy brings it back).
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+        API_INTERNAL_URL: http://api:4000/api/v1
+    image: ${WEB_IMAGE:-olivia/web:local}
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      # Next standalone binds to $HOSTNAME; Docker sets HOSTNAME=<container id>.
+      HOSTNAME: 0.0.0.0
+      # Must exceed nginx upstream keepalive_timeout (60s) to avoid reset races.
+      KEEP_ALIVE_TIMEOUT: "65000"
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/v1}
+      # Server-side fetches: Docker DNS returns all api replicas (round-robin).
+      API_INTERNAL_URL: http://api:4000/api/v1
+      WEB_URL: ${WEB_URL:-http://localhost}
+      NEXT_TELEMETRY_DISABLED: "1"
+      NODE_OPTIONS: --max-old-space-size=384
+    expose: ["3000"]
+    deploy:
+      replicas: 2
+      resources:
+        limits: { cpus: "1", memory: 512M }
+        reservations: { memory: 192M }
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+  # ---------------------------------------------------------------- edge
+  nginx:
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 128M }
+    image: nginx:1.28-alpine
+    ports:
+      - "${NGINX_HOST_PORT:-80}:80"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./infra/nginx/snippets:/etc/nginx/snippets:ro
+      - nginxcache:/var/cache/nginx
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/nginx-health || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    restart: unless-stopped
+    logging: *default-logging
+    networks: [olivia]
+
+volumes:
+  pgdata:
+  redisdata:
+  miniodata:
+  nginxcache:
+
+networks:
+  olivia:
+    name: olivia
+    driver: bridge

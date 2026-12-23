@@ -1,0 +1,51 @@
+# ingress-nginx + cert-manager (used by staging; production swaps this for an
+# AWS ALB Ingress so WAFv2 + ACM can be attached — see overlays/production).
+#
+# NOTE: the community ingress-nginx project is in end-of-life / best-effort mode;
+# new clusters should prefer the ALB (production overlay) or a Gateway API
+# implementation. This manifest is kept for in-cluster TLS and staging parity.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: olivia
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "3"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "30"
+    # Peak-EWMA balancing across pod endpoints (endpoints, not the Service VIP).
+    nginx.ingress.kubernetes.io/load-balance: ewma
+    nginx.ingress.kubernetes.io/proxy-next-upstream: "error timeout http_502 http_503 http_504"
+    nginx.ingress.kubernetes.io/proxy-next-upstream-tries: "3"
+    nginx.ingress.kubernetes.io/enable-cors: "false"
+    # Coarse per-IP limits; fine-grained limits live in the API (Redis-backed).
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+    nginx.ingress.kubernetes.io/limit-burst-multiplier: "4"
+    nginx.ingress.kubernetes.io/limit-connections: "200"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - olivia.example.com
+      secretName: olivia-tls
+  rules:
+    - host: olivia.example.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  name: http

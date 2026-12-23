@@ -1,0 +1,82 @@
+# Staging: smaller HPA bounds, ingress-nginx + cert-manager (letsencrypt-staging),
+# Secret created manually (or via ESO) as `olivia-secrets`.
+#   kubectl apply -k infra/k8s/overlays/staging
+# CI pins images with:
+#   cd infra/k8s/overlays/staging && kustomize edit set image olivia/api=<ecr>/olivia/api:<sha>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: olivia
+
+resources:
+  - ../../base
+
+labels:
+  - pairs:
+      environment: staging
+    includeSelectors: false
+
+images:
+  - name: olivia/api
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/olivia/api
+    newTag: "0.0.0-staging"   # CI sets the git SHA (ECR tags are immutable)
+  - name: olivia/web
+    newName: 123456789012.dkr.ecr.us-east-1.amazonaws.com/olivia/web
+    newTag: "0.0.0-staging"   # CI sets the git SHA (ECR tags are immutable)
+
+configMapGenerator:
+  - name: olivia-config
+    behavior: merge
+    literals:
+      - LOG_LEVEL=debug
+      - WEB_URL=https://staging.olivia.example.com
+      - S3_BUCKET=olivia-staging-media-123456789012
+      - S3_PUBLIC_URL=https://cdn.staging.olivia.example.com
+      - MAIL_FROM=Olivia Market (staging) <no-reply@staging.olivia.example.com>
+
+patches:
+  - target: { kind: HorizontalPodAutoscaler, name: api }
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 6
+  - target: { kind: HorizontalPodAutoscaler, name: web }
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 2
+      - op: replace
+        path: /spec/maxReplicas
+        value: 4
+  - target: { kind: HorizontalPodAutoscaler, name: worker }
+    patch: |-
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+      - op: replace
+        path: /spec/maxReplicas
+        value: 3
+  - target: { kind: Deployment, name: "api|web" }
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+  - target: { kind: Deployment, name: worker }
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target: { kind: Ingress, name: olivia }
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt-staging
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: staging.olivia.example.com
+      - op: replace
+        path: /spec/rules/0/host
+        value: staging.olivia.example.com

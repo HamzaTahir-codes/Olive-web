@@ -1,0 +1,57 @@
+# Base manifests for Olivia Market. Do not apply directly — use an overlay:
+#   kubectl apply -k infra/k8s/overlays/staging
+#   kubectl apply -k infra/k8s/overlays/production
+#
+# Prerequisites in the cluster (installed by platform tooling, not here):
+#   metrics-server (HPA), kube-prometheus-stack (ServiceMonitor CRD),
+#   cert-manager + ingress-nginx (staging) / AWS Load Balancer Controller (production),
+#   External Secrets Operator (production), cluster-autoscaler or Karpenter.
+#
+# The Secret `olivia-secrets` is NOT managed here (see secret.template.yaml).
+# The migration Job lives in ./jobs and is applied BEFORE the app rollout.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: olivia
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: olivia-market
+      app.kubernetes.io/managed-by: kustomize
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - serviceaccounts.yaml
+  - api.yaml
+  - worker.yaml
+  - web.yaml
+  - ingress.yaml
+  - networkpolicies.yaml
+  - servicemonitor.yaml
+
+configMapGenerator:
+  - name: olivia-config
+    literals:
+      - NODE_ENV=production
+      - PORT=4000
+      - LOG_LEVEL=info
+      - TRUST_PROXY=true
+      - PLATFORM_COMMISSION_PCT=10
+      - WEB_URL=https://olivia.example.com
+      - API_INTERNAL_URL=http://api:4000/api/v1
+      - NEXT_PUBLIC_API_URL=/api/v1
+      - KEEP_ALIVE_TIMEOUT=65000
+      - S3_ENDPOINT=
+      - S3_REGION=us-east-1
+      - S3_BUCKET=olivia-media
+      - S3_PUBLIC_URL=https://cdn.olivia.example.com
+      - SMTP_HOST=email-smtp.us-east-1.amazonaws.com
+      - SMTP_PORT=587
+      - MAIL_FROM=Olivia Market <no-reply@olivia.example.com>
+
+images:
+  - name: olivia/api
+    newTag: latest
+  - name: olivia/web
+    newTag: latest

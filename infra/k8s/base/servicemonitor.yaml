@@ -1,0 +1,26 @@
+# Requires the Prometheus Operator CRDs (kube-prometheus-stack).
+# The API must expose Prometheus metrics at GET /metrics on port 4000
+# (e.g. fastify-metrics / prom-client). /metrics is NOT routed by the Ingress
+# (only /api/* is), so it is reachable in-cluster only.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: api
+  labels:
+    release: kube-prometheus-stack   # must match the Prometheus serviceMonitorSelector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  # namespaceSelector omitted => same namespace as this ServiceMonitor
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+      honorLabels: false
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_name]
+          targetLabel: pod
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
